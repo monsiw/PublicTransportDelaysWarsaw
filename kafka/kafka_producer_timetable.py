@@ -6,6 +6,9 @@ import requests
 from dotenv import load_dotenv
 from kafka import KafkaProducer
 from typing import List
+import csv
+import io
+import zipfile
 
 load_dotenv()
 
@@ -15,7 +18,7 @@ logging.basicConfig(
 )
 
 URL_API = "https://dane.um.warszawa.pl/api/action/get_ztm_odjazdy_linii_z_przystanku"
-
+GTFS_URL = "https://mkuran.pl/gtfs/warsaw.zip"
 TOPIC = "timetable_data"
 
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
@@ -31,6 +34,25 @@ payload = {
     "line": "151"
 }
 
+def query_stop_coordinates() -> dict:
+    response = requests.get(GTFS_URL, timeout=60)
+    response.raise_for_status()
+
+    stop_id = payload["busstopId"] + payload["busstopNr"]
+
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        with archive.open("stops.txt") as file:
+            reader = csv.DictReader(
+                io.TextIOWrapper(file, encoding="utf-8-sig")
+            )
+
+            for stop in reader:
+                if stop["stop_id"] == stop_id:
+                    return {
+                        "stop_lat": float(stop["stop_lat"]),
+                        "stop_lon": float(stop["stop_lon"])
+                    }
+    raise ValueError(f"Stop {stop_id} not found")
 
 def query_data() -> List[dict]:
     response = requests.post(
@@ -43,11 +65,13 @@ def query_data() -> List[dict]:
     data = response.json()
     if not isinstance(data, list):
         raise ValueError("Unexpected API response")
+    stop_coordinates = query_stop_coordinates()
     logging.info(f"Downloaded {len(data)} departures")
     return [
         {
             **{item["key"]: item["value"] for item in record},
-            **payload
+            **payload,
+            **stop_coordinates
         }
         for record in data
     ]
