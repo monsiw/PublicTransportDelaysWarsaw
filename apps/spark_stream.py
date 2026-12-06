@@ -1,22 +1,16 @@
 from geopy.distance import geodesic
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import udf, col
-from pyspark.sql.types import (
-    StructType,
-    StructField,
-    StringType,
-    DoubleType
-)
+from pyspark.sql.types import (StructType, StructField, StringType, DoubleType)
 from pyspark.sql.functions import from_json, col
 #from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES, DB_FIELDS
 from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES
 import logging
 from datetime import datetime
 from pyspark.sql.functions import col, when
-
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s:%(funcName)s:%(levelname)s:%(message)s"
-)
+import psycopg2
+from pyspark.sql.functions import to_date, concat
+logging.basicConfig(level=logging.INFO, format="%(asctime)s:%(funcName)s:%(levelname)s:%(message)s")
 
 TIME_BEFORE = 10
 TIME_AFTER = 30
@@ -134,6 +128,60 @@ def start_streaming_test(df):
     )
     query.awaitTermination()
 
+def save_completed_departures(batch_df):
+    arrivals_df = (
+        batch_df
+        .filter(col("delay_minutes").isNotNull())
+        .withColumn("service_date", to_date(col("Time")))
+        .withColumn(
+            "stop_id",
+            concat(col("busstopId"), col("busstopNr"))
+        )
+        .select(
+            "service_date",
+            "line",
+            "brygada",
+            "stop_id",
+            "czas",
+            "VehicleNumber",
+            "Time",
+            "delay_minutes",
+            "status"
+        )
+        .orderBy("Time")
+    )
+
+    connection = psycopg2.connect(
+        host="postgres",
+        port=5432,
+        database="transport_db",
+        user=POSTGRES_PROPERTIES["user"],
+        password=POSTGRES_PROPERTIES["password"]
+    )
+
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                for row in arrivals_df.toLocalIterator():
+                    cursor.execute("""
+                        INSERT INTO completed_departures (
+                            service_date,
+                            line,
+                            brygada,
+                            stop_id,
+                            scheduled_time,
+                            vehicle_number,
+                            actual_time,
+                            delay_minutes,
+                            status
+                        )
+                        VALUES (%s, %s, %s, %s, %s,
+                                %s, %s, %s, %s)
+                        ON CONFLICT DO NOTHING
+                    """, tuple(row))
+    finally:
+        connection.close()
+
 def start_streaming(df):
     def write_batch(batch_df, batch_id):
         (
@@ -145,6 +193,7 @@ def start_streaming(df):
                 properties=POSTGRES_PROPERTIES
             )
         )
+        save_completed_departures(batch_df)
         logging.info(f"Batch {batch_id} saved to PostgreSQL")
     query = (
         df.writeStream
@@ -178,23 +227,25 @@ def main():
 
     time_condition = col("time_difference").between(-TIME_BEFORE, TIME_AFTER)
 
+    joined_df = joined_df.filter(time_condition)
+
     joined_df = joined_df.withColumn(
         "distance_m",
-        when(
-            time_condition,
-            calculate_distance(
-                col("Lat"),
-                col("Lon"),
-                col("stop_lat"),
-                col("stop_lon")
-            )
-        ).otherwise(None)
-    )   
+        calculate_distance(
+            col("Lat"),
+            col("Lon"),
+            col("stop_lat"),
+            col("stop_lon")
+        )
+    )
+
+    joined_df = joined_df.filter(col("distance_m") <= 1000)
+
     joined_df = joined_df.withColumn(
-        "distance_m",
+        "delay_minutes",
         when(
-            col("distance_m") <= 1000,
-            col("distance_m")
+            col("distance_m") <= DISTANCE_OFFSET,
+            col("time_difference")
         ).otherwise(None)
     )
 
@@ -207,9 +258,16 @@ def main():
         ).otherwise(None)
     )
 
+    joined_df = joined_df.withColumn(
+        "status",
+        when(col("delay_minutes").isNull(), None)
+        .when(col("delay_minutes") < -1, "early")
+        .when(col("delay_minutes") <= 1, "on_time")
+        .otherwise("delayed")
+    )
+
     joined_df = joined_df.drop("time_difference")   
 
-    
     #start_streaming_test(joined_df)
     start_streaming(joined_df)
 

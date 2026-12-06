@@ -42,11 +42,11 @@ def query_data() -> List[dict]:
     if not isinstance(data, list):
         raise ValueError("Unexpected API response")
     logging.info(f"Downloaded {len(data)} vehicles")
-    # return [
-    #     vehicle for vehicle in data
-    #     if vehicle["Lines"] == "151"
-    # ]
-    return data
+    return [
+        vehicle for vehicle in data
+        if vehicle["Lines"] == "151"
+    ]
+    # return data
 
 def create_kafka_producer():
     return KafkaProducer(
