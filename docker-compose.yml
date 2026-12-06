@@ -1,7 +1,7 @@
 services:
 
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:3.9.1
     container_name: kafka
     ports:
       - "9092:9092"
@@ -34,7 +34,9 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
 
   spark-master:
-    image: apache/spark:3.5.1
+    build:
+      context: ./spark
+    image: transport-spark:3.5.1
     container_name: spark-master
     hostname: spark-master
     command: >
@@ -45,16 +47,21 @@ services:
       --webui-port 8080 &&
       tail -F /opt/spark/logs/*master*.out
       "
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}     
     ports:
       - "8080:8080"
       - "7077:7077"
+      - "4040:4040"
     volumes:
       - ./apps:/opt/spark-apps
       - ./spark-ivy:/tmp/.ivy
       - ./checkpoints:/opt/spark-checkpoints
 
   spark-worker:
-    image: apache/spark:3.5.1
+    build:
+      context: ./spark
+    image: transport-spark:3.5.1
     container_name: spark-worker
     hostname: spark-worker
     command: >
@@ -68,7 +75,6 @@ services:
       "
     ports:
       - "8081:8081"
-      - "4040:4040"
     depends_on:
       - spark-master
     volumes:
@@ -82,7 +88,8 @@ services:
     container_name: superset
     hostname: superset
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     ports:
       - "8088:8088"
     environment:
@@ -112,7 +119,11 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U transport -d transport_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 volumes:
   kafka_data:
   postgres_data:
