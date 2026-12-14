@@ -25,28 +25,32 @@ headers = {
     "Content-Type": "application/json"
 }
 
-payload = {
-    "type": 1
-}
-
+# payload = {
+#     "type": 1
+# }
 
 def query_data() -> List[dict]:
-    response = requests.post(
-        URL_API,
-        headers=headers,
-        json=payload,
-        timeout=15
-    )
-    response.raise_for_status()
-    data = response.json()
-    if not isinstance(data, list):
-        raise ValueError("Unexpected API response")
-    logging.info(f"Downloaded {len(data)} vehicles")
-    return [
-        vehicle for vehicle in data
-        if vehicle["Lines"] == "151"
-    ]
-    # return data
+    vehicles = []  
+    for vehicle_type in [1, 2]:  
+        response = requests.post(
+            URL_API,
+            headers=headers,
+            json={"type": vehicle_type},
+            timeout=15
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, list):
+            raise ValueError("Unexpected API response")
+        logging.info(f"Downloaded {len(data)} vehicles of type {vehicle_type}")
+        for vehicle in data:
+            vehicle["vehicle_type"] = vehicle_type
+            vehicles.append(vehicle)    
+        # return [
+    #     vehicle for vehicle in data
+    #     if vehicle["Lines"] == "151"
+    # ]
+    return vehicles #data
 
 def create_kafka_producer():
     return KafkaProducer(
@@ -65,7 +69,7 @@ def stream():
                 for vehicle in results:
                     future = producer.send(
                         TOPIC,
-                        key=vehicle["VehicleNumber"],
+                        key=f'{vehicle["vehicle_type"]}_{vehicle["VehicleNumber"]}',
                         value=vehicle)
                     futures.append(future)
                 for future in futures:

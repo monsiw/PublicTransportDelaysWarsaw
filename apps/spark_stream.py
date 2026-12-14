@@ -1,15 +1,14 @@
 from geopy.distance import geodesic
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import udf, col
-from pyspark.sql.types import (StructType, StructField, StringType, DoubleType)
+from pyspark.sql.types import (StructType, StructField, StringType, DoubleType, IntegerType)
 from pyspark.sql.functions import from_json, col
 #from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES, DB_FIELDS
 from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES
 import logging
-from datetime import datetime
-from pyspark.sql.functions import col, when
+from datetime import datetime, timedelta
+from pyspark.sql.functions import col, when, to_date, concat, regexp_replace, trim
 import psycopg2
-from pyspark.sql.functions import to_date, concat
 logging.basicConfig(level=logging.INFO, format="%(asctime)s:%(funcName)s:%(levelname)s:%(message)s")
 
 TIME_BEFORE = 10
@@ -17,6 +16,7 @@ TIME_AFTER = 30
 DISTANCE_OFFSET = 50
 
 GPS_SCHEMA = StructType([
+    StructField("vehicle_type", IntegerType(), True),
     StructField("VehicleNumber", StringType(), True),
     StructField("Lines", StringType(), True),
     StructField("Brigade", StringType(), True),
@@ -26,6 +26,8 @@ GPS_SCHEMA = StructType([
 ])
 
 TIMETABLE_SCHEMA = StructType([
+    StructField("vehicle_type", IntegerType(), True),
+    StructField("service_date", StringType(), True),    
     StructField("line", StringType(), True),
     StructField("brygada", StringType(), True),
     StructField("kierunek", StringType(), True),
@@ -49,12 +51,13 @@ def calculate_distance(lat, lon, stop_lat, stop_lon):
     return geodesic(vehicle_gps, stop_gps).meters
 
 @udf(DoubleType())
-def calculate_time(time_set, real_time):
-    if None in (time_set, real_time):
+def calculate_time(time_set, real_time, service_date):
+    if None in (time_set, real_time, service_date):
         return None
     actual = datetime.strptime(real_time, "%Y-%m-%d %H:%M:%S")
-    scheduled = datetime.strptime(time_set, "%H:%M:%S")
-    scheduled = datetime.combine(actual.date(), scheduled.time())
+    scheduled_date = datetime.strptime(service_date, "%Y-%m-%d")
+    hours, minutes, seconds = map(int, time_set.split(":"))
+    scheduled = scheduled_date + timedelta(hours=hours, minutes=minutes, seconds=seconds)    
     delay = (actual - scheduled).total_seconds()
     return delay/60
 
@@ -65,6 +68,8 @@ def create_spark_session() -> SparkSession:
             "spark.jars.packages",
             "org.postgresql:postgresql:42.5.4,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1",
         )
+        .config("spark.sql.shuffle.partitions", "8")
+        .config("spark.sql.session.timeZone", "Europe/Warsaw")
         .getOrCreate()
     )
 
@@ -80,6 +85,7 @@ def create_initial_dataframe(spark_session, topic):
             .option("kafka.bootstrap.servers", "kafka:9092")
             .option("subscribe", topic)
             .option("startingOffsets", "earliest")
+            .option("maxOffsetsPerTrigger", "10000")
             .load()
         )
         logging.info("Initial dataframe created successfully")
@@ -90,17 +96,33 @@ def create_initial_dataframe(spark_session, topic):
 
 
 def join_dataframes(gps_df, timetable_df):
+    gps_df = gps_df.withColumn(
+        "brigade_normalized",
+        regexp_replace(trim(col("Brigade")), r"^0+(?=\d+$)", "")
+    )
+    timetable_df = timetable_df.withColumn(
+        "brygada_normalized",
+        regexp_replace(trim(col("brygada")), r"^0+(?=\d+$)", "")
+    )
     joined_df = gps_df.join(
         timetable_df,
         (
+            (gps_df["vehicle_type"] == timetable_df["vehicle_type"])
+            &
             (gps_df["Lines"] == timetable_df["line"])
             &
             (
-                gps_df["Brigade"].cast("int") ==
-                timetable_df["brygada"].cast("int")
+                gps_df["brigade_normalized"] ==
+                timetable_df["brygada_normalized"]
             )
         ),
         "inner"
+    )
+    joined_df = joined_df.drop(
+        timetable_df["vehicle_type"]
+    ).drop(
+        "brigade_normalized",
+        "brygada_normalized"
     )
     return joined_df
 
@@ -132,13 +154,14 @@ def save_completed_departures(batch_df):
     arrivals_df = (
         batch_df
         .filter(col("delay_minutes").isNotNull())
-        .withColumn("service_date", to_date(col("Time")))
+        .withColumn("service_date", to_date(col("service_date")))
         .withColumn(
             "stop_id",
             concat(col("busstopId"), col("busstopNr"))
         )
         .select(
             "service_date",
+            "vehicle_type",
             "line",
             "brygada",
             "stop_id",
@@ -166,6 +189,7 @@ def save_completed_departures(batch_df):
                     cursor.execute("""
                         INSERT INTO completed_departures (
                             service_date,
+                            vehicle_type,
                             line,
                             brygada,
                             stop_id,
@@ -176,7 +200,7 @@ def save_completed_departures(batch_df):
                             status
                         )
                         VALUES (%s, %s, %s, %s, %s,
-                                %s, %s, %s, %s)
+                                %s, %s, %s, %s, %s)
                         ON CONFLICT DO NOTHING
                     """, tuple(row))
     finally:
@@ -201,7 +225,7 @@ def start_streaming(df):
         .outputMode("append")
         .option(
             "checkpointLocation",
-            "/opt/spark-checkpoints/postgres"
+            "/opt/spark-checkpoints/postgres_v2"
         )
         .trigger(processingTime="10 seconds")
         .start()
@@ -223,7 +247,7 @@ def main():
 
     joined_df = joined_df.withColumn(
         "time_difference",
-        calculate_time(col("czas"), col("Time")))
+        calculate_time(col("czas"), col("Time"), col("service_date")))
 
     time_condition = col("time_difference").between(-TIME_BEFORE, TIME_AFTER)
 
@@ -249,14 +273,14 @@ def main():
         ).otherwise(None)
     )
 
-    joined_df = joined_df.withColumn(
-        "delay_minutes",
-        when(
-            time_condition &
-            (col("distance_m") <= DISTANCE_OFFSET),
-            col("time_difference")
-        ).otherwise(None)
-    )
+    # joined_df = joined_df.withColumn(
+    #     "delay_minutes",
+    #     when(
+    #         time_condition &
+    #         (col("distance_m") <= DISTANCE_OFFSET),
+    #         col("time_difference")
+    #     ).otherwise(None)
+    # )
 
     joined_df = joined_df.withColumn(
         "status",
