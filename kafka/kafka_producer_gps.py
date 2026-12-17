@@ -8,26 +8,17 @@ from kafka import KafkaProducer
 from typing import List
 
 load_dotenv()
-
 logging.basicConfig(
     format="%(asctime)s - %(message)s",
     level=logging.INFO
 )
-
 URL_API = "https://dane.um.warszawa.pl/api/action/get_ztm_lokalizacja_pojazdow"
-
 TOPIC = "gps_positions"
-
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS")
-
 headers = {
     "Authorization": os.getenv("WTP_API_KEY"),
     "Content-Type": "application/json"
 }
-
-# payload = {
-#     "type": 1
-# }
 
 def query_data() -> List[dict]:
     vehicles = []  
@@ -46,10 +37,6 @@ def query_data() -> List[dict]:
         for vehicle in data:
             vehicle["vehicle_type"] = vehicle_type
             vehicles.append(vehicle)    
-        # return [
-    #     vehicle for vehicle in data
-    #     if vehicle["Lines"] == "151"
-    # ]
     return vehicles #data
 
 def create_kafka_producer():
@@ -81,6 +68,6 @@ def stream():
             time.sleep(10)
     finally:
         producer.close()
-
+        
 if __name__ == "__main__":
     stream()
