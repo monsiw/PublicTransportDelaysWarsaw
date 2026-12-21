@@ -6,11 +6,13 @@ from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES
 import logging
 from datetime import datetime, timedelta
 import psycopg2
+from psycopg2 import sql
+from psycopg2.extras import execute_values
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s:%(funcName)s:%(levelname)s:%(message)s")
 TIME_BEFORE = 10
 TIME_AFTER = 30
-DISTANCE_OFFSET = 50
+DISTANCE_OFFSET = 25
 GPS_SCHEMA = StructType([
     StructField("vehicle_type", IntegerType(), True),
     StructField("VehicleNumber", StringType(), True),
@@ -76,6 +78,7 @@ def create_initial_dataframe(spark_session, topic):
             .option("subscribe", topic)
             .option("startingOffsets", "earliest")
             .option("maxOffsetsPerTrigger", "10000")
+            # .option("failOnDataLoss", "false")
             .load()
         )
         logging.info("Initial dataframe created successfully")
@@ -138,7 +141,28 @@ def start_streaming_test(df):
     )
     query.awaitTermination()
 
-def save_completed_departures(batch_df):
+def save_transport_data(batch_df, cursor):
+    columns = batch_df.columns
+    query = sql.SQL("""
+        INSERT INTO transport_data ({})
+        VALUES %s
+        ON CONFLICT ON CONSTRAINT unique_transport_measurement
+        DO NOTHING
+    """).format(
+        sql.SQL(", ").join(
+            sql.Identifier(column) for column in columns
+        )
+    )
+    rows = []
+    for row in batch_df.toLocalIterator():
+        rows.append(tuple(row))
+        if len(rows) >= 1000:
+            execute_values(cursor, query, rows) #execute_values() pozwala zapisywać wiele rekordów jednocześnie, zamiast wykonywać osobne zapytanie dla każdego wiersza
+            rows.clear()
+    if rows:
+        execute_values(cursor, query, rows)
+
+def save_completed_departures(batch_df, cursor):
     arrivals_df = (
         batch_df
         .filter(col("delay_minutes").isNotNull())
@@ -154,55 +178,76 @@ def save_completed_departures(batch_df):
             "VehicleNumber",
             "Time",
             "delay_minutes",
-            "status")
-        .orderBy("Time")
+            "status",
+            "distance_m")
+        .orderBy("distance_m", "Time")
     )
-    connection = psycopg2.connect(
-        host="postgres",
-        port=5432,
-        database="transport_db",
-        user=POSTGRES_PROPERTIES["user"],
-        password=POSTGRES_PROPERTIES["password"])
-    try:
-        with connection:
-            with connection.cursor() as cursor:
-                for row in arrivals_df.toLocalIterator():
-                    cursor.execute("""INSERT INTO completed_departures (
-                            service_date,
-                            vehicle_type,
-                            line,
-                            brygada,
-                            stop_id,
-                            scheduled_time,
-                            vehicle_number,
-                            actual_time,
-                            delay_minutes,
-                            status)
-                        VALUES (%s, %s, %s, %s, %s,
-                                %s, %s, %s, %s, %s)
-                        ON CONFLICT DO NOTHING""", tuple(row))
-    finally:
-        connection.close()
+    for row in arrivals_df.toLocalIterator():
+        cursor.execute("""
+            INSERT INTO completed_departures (
+                service_date,
+                vehicle_type,
+                line,
+                brygada,
+                stop_id,
+                scheduled_time,
+                vehicle_number,
+                actual_time,
+                delay_minutes,
+                status,
+                distance_m
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+
+            ON CONFLICT (
+                service_date,
+                vehicle_type,
+                line,
+                brygada,
+                stop_id,
+                scheduled_time
+            )
+            DO UPDATE SET
+                vehicle_number = EXCLUDED.vehicle_number,
+                actual_time = EXCLUDED.actual_time,
+                delay_minutes = EXCLUDED.delay_minutes,
+                status = EXCLUDED.status,
+                distance_m = EXCLUDED.distance_m
+
+            WHERE completed_departures.distance_m IS NULL
+               OR EXCLUDED.distance_m < completed_departures.distance_m
+        """, tuple(row))
 
 def start_streaming(df):
     def write_batch(batch_df, batch_id):
-        (
-            batch_df.write
-            .jdbc(
-                url=POSTGRES_URL,
-                table="transport_data",
-                mode="append",
-                properties=POSTGRES_PROPERTIES
+        batch_df.persist() #Zapobiega niepotrzebnemu ponownemu obliczaniu DataFrame przy dwóch zapisach
+        connection = None
+        try:
+            connection = psycopg2.connect(
+                host="postgres",
+                port=5432,
+                database="transport_db",
+                user=POSTGRES_PROPERTIES["user"],
+                password=POSTGRES_PROPERTIES["password"]
             )
-        )
-        save_completed_departures(batch_df)
-        logging.info(f"Batch {batch_id} saved to PostgreSQL")
+            with connection: #Zarządza wspólną transakcją
+                with connection.cursor() as cursor: #	Udostępnia wspólny kursor obu funkcjom
+                    save_transport_data(batch_df, cursor)
+                    save_completed_departures(batch_df, cursor)
+            logging.info(f"Batch {batch_id} saved to PostgreSQL")
+        except Exception:
+            logging.exception(f"Batch {batch_id} failed")
+            raise
+        finally:
+            if connection is not None:
+                connection.close()
+            batch_df.unpersist() #	Zwalnia pamięć zajmowaną przez DataFrame
     query = (
         df.writeStream
         .foreachBatch(write_batch)
         .outputMode("append")
         .option("checkpointLocation",
-            "/opt/spark-checkpoints/postgres_v2")
+            "/opt/spark-checkpoints/postgres_v3")
         .trigger(processingTime="10 seconds")
         .start()
     )
