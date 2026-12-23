@@ -1,8 +1,16 @@
 from geopy.distance import geodesic
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import udf, col, when, to_date, concat, regexp_replace, trim, from_json
-from pyspark.sql.types import StructType, StructField, StringType, DoubleType, IntegerType
-from src.constants import POSTGRES_URL, POSTGRES_PROPERTIES
+from pyspark.sql.functions import (
+    udf, col, when, to_date, concat, regexp_replace, trim, from_json,
+    struct, to_json
+)
+from pyspark.sql.types import (
+    StructType, StructField, StringType, DoubleType, IntegerType, BooleanType
+)
+from pyspark.sql.streaming.state import GroupStateTimeout
+from src.constants import POSTGRES_PROPERTIES
+import json
+import pandas as pd
 import logging
 from datetime import datetime, timedelta
 import psycopg2
@@ -12,7 +20,18 @@ from psycopg2.extras import execute_values
 logging.basicConfig(level=logging.INFO, format="%(asctime)s:%(funcName)s:%(levelname)s:%(message)s")
 TIME_BEFORE = 10
 TIME_AFTER = 30
-DISTANCE_OFFSET = 25
+DISTANCE_OFFSET = 25           # promień przystanku [m]
+MOVEMENT_TOLERANCE = 5          # maksymalny ruch między pomiarami podczas postoju [m]
+AWAY_CONFIRMATIONS = 2          # liczba kolejnych wzrostów odległości
+MAX_MEASUREMENT_GAP = 90        # maksymalna przerwa między pomiarami [s]
+STATE_TIMEOUT = 60 * 60 * 1000  # usuwanie nieaktywnego stanu po 1 h [ms]
+
+CANDIDATES_TOPIC = "departure_candidates"
+DEPARTURE_KEY = [
+    "service_date", "vehicle_type", "line", "brygada",
+    "busstopId", "busstopNr", "czas", "VehicleNumber"
+]
+
 GPS_SCHEMA = StructType([
     StructField("vehicle_type", IntegerType(), True),
     StructField("VehicleNumber", StringType(), True),
@@ -141,6 +160,178 @@ def start_streaming_test(df):
     )
     query.awaitTermination()
 
+def publish_candidates(df):
+    # Kafka przekazuje dopasowane pomiary do drugiego zapytania streamingowego.
+    # Jeden klucz reprezentuje kandydata na odjazd konkretnego pojazdu.
+    return (
+        df.select(
+            to_json(struct(*[col(c) for c in DEPARTURE_KEY])).alias("key"),
+            to_json(struct(*[col(c) for c in df.columns])).alias("value")
+        )
+        .writeStream
+        .format("kafka")
+        .option("kafka.bootstrap.servers", "kafka:9092")
+        .option("topic", CANDIDATES_TOPIC)
+        .option("checkpointLocation", "/opt/spark-checkpoints/candidates_no_bearing_v1")
+        .outputMode("append")
+        .trigger(processingTime="10 seconds")
+        .start()
+    )
+
+
+def detect_departure(key, pdf_iter, state):
+    """
+    Wykrywa odjazd z pomiarów GPS, bez sprawdzania azymutu.
+    Stan jest utrzymywany pomiędzy micro-batchami dla jednego DEPARTURE_KEY.
+    """
+    if state.hasTimedOut:
+        state.remove()
+        return
+
+    frames = list(pdf_iter)
+    if not frames:
+        return
+
+    pdf = pd.concat(frames, ignore_index=True)
+    if pdf.empty:
+        return
+
+    # Zachowujemy wszystkie dopasowane pomiary w transport_data.
+    # Oddzielny rekord z is_departure=True będzie potwierdzonym odjazdem.
+    yield pdf.assign(is_departure=False)
+
+    if any(pd.isna(value) or str(value).strip() == "" for value in key):
+        return
+
+    current = json.loads(state.get[0]) if state.exists else {
+        "previous": None,
+        "candidate": None,
+        "away_count": 0,
+        "confirmed": False
+    }
+
+    if current["confirmed"]:
+        state.setTimeoutDuration(STATE_TIMEOUT)
+        return
+
+    # Czas GPS, a nie timestamp wiadomości Kafka, określa kolejność.
+    pdf = pdf.sort_values("Time", kind="stable", na_position="last")
+    confirmed_row = None
+
+    for raw_row in pdf.to_dict("records"):
+        row = {k: None if pd.isna(v) else v for k, v in raw_row.items()}
+        if any(row.get(c) is None for c in ("Time", "Lat", "Lon", "distance_m")):
+            continue
+
+        try:
+            now = datetime.strptime(row["Time"], "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            continue
+
+        previous = current["previous"]
+        distance = row["distance_m"]
+
+        if previous is not None:
+            old_time = datetime.strptime(previous["Time"], "%Y-%m-%d %H:%M:%S")
+            gap = (now - old_time).total_seconds()
+
+            # Duplikat czasu GPS lub pomiar starszy od poprzedniego.
+            if gap <= 0:
+                continue
+
+            # Nie łączymy pomiarów odległych od siebie w czasie.
+            if gap > MAX_MEASUREMENT_GAP:
+                current["candidate"] = None
+                current["away_count"] = 0
+                previous = None
+
+        if previous is not None:
+            movement = geodesic(
+                (previous["Lat"], previous["Lon"]),
+                (row["Lat"], row["Lon"])
+            ).meters
+            previous_distance = previous["distance_m"]
+            distance_change = distance - previous_distance
+
+            if (
+                previous_distance <= DISTANCE_OFFSET
+                and distance <= DISTANCE_OFFSET
+                and movement <= MOVEMENT_TOLERANCE
+            ):
+                # Dwa bliskie pomiary z niewielką zmianą położenia:
+                # pojazd prawdopodobnie stoi przy przystanku.
+                # Zapamiętujemy ostatni pomiar w czasie postoju.
+                if row.get("delay_minutes") is not None:
+                    current["candidate"] = row
+                else:
+                    current["candidate"] = None
+                current["away_count"] = 0
+
+            elif current["candidate"] is not None:
+                if distance_change >= MOVEMENT_TOLERANCE:
+                    current["away_count"] += 1
+                else:
+                    current["away_count"] = 0
+                    if distance_change <= -MOVEMENT_TOLERANCE:
+                        # Pojazd ponownie wyraźnie zbliża się do przystanku.
+                        current["candidate"] = None
+
+                if (
+                    current["away_count"] >= AWAY_CONFIRMATIONS
+                    and distance > DISTANCE_OFFSET
+                ):
+                    # Odjazd potwierdzony. Czas przybliżamy ostatnim
+                    # pomiarem wykonanym podczas postoju.
+                    confirmed_row = current["candidate"]
+                    current["confirmed"] = True
+                    current["candidate"] = None
+                    current["previous"] = None
+                    current["away_count"] = 0
+                    break
+
+        current["previous"] = {
+            "Time": row["Time"],
+            "Lat": row["Lat"],
+            "Lon": row["Lon"],
+            "distance_m": distance
+        }
+
+    # Nie tworzymy długotrwałego stanu dla pojazdu,
+    # który nie zatrzymał się w pobliżu przystanku.
+    if (
+        not current["confirmed"]
+        and current["candidate"] is None
+        and (
+            current["previous"] is None
+            or current["previous"]["distance_m"] > DISTANCE_OFFSET
+        )
+    ):
+        if state.exists:
+            state.remove()
+    else:
+        state.update((json.dumps(current, allow_nan=False),))
+        state.setTimeoutDuration(STATE_TIMEOUT)
+
+    if confirmed_row is not None:
+        yield pd.DataFrame(
+            [confirmed_row], columns=pdf.columns
+        ).assign(is_departure=True)
+
+
+def detect_departures_stream(df):
+    # Osobne zapytanie streamingowe z własnym stanem i checkpointem.
+    output_schema = StructType(
+        list(df.schema.fields) + [StructField("is_departure", BooleanType(), False)]
+    )
+    return df.groupBy(*DEPARTURE_KEY).applyInPandasWithState(
+        func=detect_departure,
+        outputStructType=output_schema,
+        stateStructType="data string",
+        outputMode="append",
+        timeoutConf=GroupStateTimeout.ProcessingTimeTimeout
+    )
+
+
 def save_transport_data(batch_df, cursor):
     columns = batch_df.columns
     query = sql.SQL("""
@@ -195,9 +386,10 @@ def save_completed_departures(batch_df, cursor):
                 actual_time,
                 delay_minutes,
                 status,
-                distance_m
+                distance_m,
+                departure_confirmed
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
 
             ON CONFLICT (
                 service_date,
@@ -212,10 +404,12 @@ def save_completed_departures(batch_df, cursor):
                 actual_time = EXCLUDED.actual_time,
                 delay_minutes = EXCLUDED.delay_minutes,
                 status = EXCLUDED.status,
-                distance_m = EXCLUDED.distance_m
+                distance_m = EXCLUDED.distance_m,
+                departure_confirmed = TRUE
 
-            WHERE completed_departures.distance_m IS NULL
-               OR EXCLUDED.distance_m < completed_departures.distance_m
+            -- Nowy potwierdzony odjazd może zastąpić wcześniejsze oszacowanie.
+            -- Powtórne przetworzenie nie nadpisze już potwierdzonego odjazdu.
+            WHERE completed_departures.departure_confirmed IS DISTINCT FROM TRUE
         """, tuple(row))
 
 def start_streaming(df):
@@ -232,8 +426,15 @@ def start_streaming(df):
             )
             with connection: #Zarządza wspólną transakcją
                 with connection.cursor() as cursor: #	Udostępnia wspólny kursor obu funkcjom
-                    save_transport_data(batch_df, cursor)
-                    save_completed_departures(batch_df, cursor)
+                    measurements = batch_df.filter(
+                        ~col("is_departure")
+                    ).drop("is_departure")
+                    departures = batch_df.filter(
+                        col("is_departure")
+                    ).drop("is_departure")
+
+                    save_transport_data(measurements, cursor)
+                    save_completed_departures(departures, cursor)
             logging.info(f"Batch {batch_id} saved to PostgreSQL")
         except Exception:
             logging.exception(f"Batch {batch_id} failed")
@@ -247,11 +448,11 @@ def start_streaming(df):
         .foreachBatch(write_batch)
         .outputMode("append")
         .option("checkpointLocation",
-            "/opt/spark-checkpoints/postgres_v3")
+            "/opt/spark-checkpoints/postgres_departures_no_bearing_v1")
         .trigger(processingTime="10 seconds")
         .start()
     )
-    query.awaitTermination()
+    return query
 
 def main():
     spark = create_spark_session()
@@ -299,7 +500,21 @@ def main():
 
     joined_df = joined_df.drop("time_difference")   
 
-    start_streaming(joined_df)
+    # Pierwsze zapytanie: GPS + rozkład -> Kafka.
+    candidate_query = publish_candidates(joined_df)
+    departure_query = None
+    try:
+        # Drugie zapytanie: kolejne pomiary -> wykrywanie postoju/odjazdu -> PostgreSQL.
+        candidates_raw = create_initial_dataframe(spark, CANDIDATES_TOPIC)
+        candidates = create_final_dataframe(candidates_raw, joined_df.schema)
+
+        detected = detect_departures_stream(candidates)
+        departure_query = start_streaming(detected)
+        spark.streams.awaitAnyTermination()
+    finally:
+        if departure_query is not None:
+            departure_query.stop()
+        candidate_query.stop()
 
 if __name__ == "__main__":
     main()
